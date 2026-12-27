@@ -1,0 +1,142 @@
+rules_version = '2';
+// Spark-plan rules: no Cloud Functions. Integrity that functions used to guarantee is enforced here with
+// batched writes + getAfter()/existsAfter(). Previous function-based rules: firestore.blaze-functions.rules
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function vitEmail() { return request.auth.token.email.lower().matches('^[a-z]+\\.[a-z]+[0-9]{0,4}@vitstudent\\.ac\\.in$'); }
+    function vit() { return request.auth != null && request.auth.token.email_verified == true && vitEmail(); }
+    function me(u) { return vit() && request.auth.uid == u; }
+    // Admin claim can only be set with the Admin SDK; no client path can grant it.
+    function admin() { return vit() && request.auth.token.get('admin', false) == true; }
+    function lpath(id) { return /databases/$(database)/documents/listings/$(id); }
+    function favPath(id) { return /databases/$(database)/documents/favourites/$(request.auth.uid + '_' + id); }
+    function favDelta(id, d) { return (d == 1 && existsAfter(favPath(id)) && !exists(favPath(id))) || (d == -1 && !existsAfter(favPath(id)) && exists(favPath(id))); }
+    function validListing(d) {
+      return d.title is string && d.title.size() >= 3 && d.title.size() <= 100
+        && d.description is string && d.description.size() <= 3000 && d.campusId == 'vit-chennai'
+        && d.category in ['electronics','books','calculators','hostel','furniture','cycles-sports','fashion','gaming','lab','misc']
+        && d.price is int && d.price > 0 && d.price < 10000000 && d.negotiable is bool
+        && d.condition in ['brand-new','like-new','good','used','heavily-used']
+        && d.imageUrls is list && d.imageUrls.size() <= 8 && d.status in ['active','sold','inactive'];
+    }
+
+    match /users/{uid} {
+      allow read: if (request.auth != null && request.auth.uid == uid) || admin();
+      // Profile is created right after sign-up, before the email is verified.
+      allow create: if request.auth != null && request.auth.uid == uid && vitEmail()
+        && request.resource.data.keys().hasOnly(['uid','firstName','lastName','email','phoneNumber','phoneVisible','campusId','verified','createdAt','updatedAt'])
+        && request.resource.data.uid == uid && request.resource.data.email == request.auth.token.email.lower()
+        && request.resource.data.phoneNumber.matches('^[6-9][0-9]{9}$') && request.resource.data.phoneVisible == false
+        && request.resource.data.campusId == 'vit-chennai' && request.resource.data.verified == false && request.resource.data.createdAt == request.time;
+      allow update: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['firstName','lastName','phoneNumber','phoneVisible','verified','updatedAt'])
+        && request.resource.data.phoneNumber.matches('^[6-9][0-9]{9}$')
+        && (request.resource.data.verified == resource.data.verified || (request.resource.data.verified == true && request.auth.token.email_verified == true));
+    }
+    // Public mirror of a profile. Phone number is present only when the owner turned visibility on.
+    match /publicProfiles/{uid} {
+      allow read: if vit();
+      allow create, update: if me(uid) && request.resource.data.keys().hasOnly(['firstName','lastName','phoneVisible','phoneNumber','verified'])
+        && request.resource.data.verified == true
+        && ((request.resource.data.phoneVisible == false && request.resource.data.phoneNumber == null)
+          || (request.resource.data.phoneVisible == true && request.resource.data.phoneNumber == getAfter(/databases/$(database)/documents/users/$(uid)).data.phoneNumber));
+    }
+
+    match /listings/{id} {
+      allow read: if (vit() && (resource.data.status == 'active' || resource.data.sellerId == request.auth.uid)) || admin();
+      allow create: if me(request.resource.data.sellerId) && validListing(request.resource.data) && request.resource.data.status == 'active'
+        && request.resource.data.favouriteCount == 0 && request.resource.data.createdAt == request.time;
+      allow update: if (me(resource.data.sellerId) && validListing(request.resource.data) && request.resource.data.sellerId == resource.data.sellerId
+          && request.resource.data.createdAt == resource.data.createdAt && request.resource.data.favouriteCount == resource.data.favouriteCount)
+        || admin()
+        // Any verified student may bump favouriteCount by exactly one, only together with their own favourite doc in the same batch.
+        || (vit() && resource.data.status == 'active' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['favouriteCount'])
+          && favDelta(id, request.resource.data.favouriteCount - resource.data.favouriteCount));
+      allow delete: if me(resource.data.sellerId) || admin();
+      // Append-only. The entry must match the listing's real price change made in the same batch. No client may edit or delete history.
+      match /priceHistory/{h} {
+        allow read: if vit();
+        allow update, delete: if false;
+        allow create: if vit() && getAfter(lpath(id)).data.sellerId == request.auth.uid
+          && request.resource.data.keys().hasOnly(['type','oldPrice','newPrice','createdAt']) && request.resource.data.createdAt == request.time
+          && request.resource.data.newPrice == getAfter(lpath(id)).data.price
+          && ((h == 'initial' && request.resource.data.type == 'initial' && request.resource.data.oldPrice == null && !exists(lpath(id)))
+            || (request.resource.data.type == 'change' && request.resource.data.oldPrice == get(lpath(id)).data.price && request.resource.data.newPrice != request.resource.data.oldPrice));
+      }
+    }
+
+    match /favourites/{fid} {
+      allow read: if vit() && (resource.data.userId == request.auth.uid || get(lpath(resource.data.listingId)).data.sellerId == request.auth.uid);
+      allow create: if me(request.resource.data.userId) && fid == request.resource.data.userId + '_' + request.resource.data.listingId
+        && request.resource.data.keys().hasOnly(['userId','listingId','createdAt']) && request.resource.data.createdAt == request.time;
+      allow delete: if me(resource.data.userId);
+    }
+
+    match /notifications/{nid} {
+      function n() { return request.resource.data; }
+      function hpath() { return /databases/$(database)/documents/listings/$(n().listingId)/priceHistory/$(n().historyId); }
+      function rpath() { return /databases/$(database)/documents/wanted/$(n().wantedId)/responses/$(n().listingId); }
+      // Sellers may notify a user only if that user favourited the listing and a matching price drop is on record. ID = historyId_userId, so each price update notifies once.
+      function priceDropOk() { return n().type == 'price_drop' && nid == n().historyId + '_' + n().userId
+        && get(lpath(n().listingId)).data.sellerId == request.auth.uid
+        && exists(/databases/$(database)/documents/favourites/$(n().userId + '_' + n().listingId))
+        && get(hpath()).data.newPrice == n().newPrice && get(hpath()).data.oldPrice == n().oldPrice && n().newPrice < n().oldPrice; }
+      function wantedOk() { return n().type == 'wanted_response' && existsAfter(rpath()) && getAfter(rpath()).data.responderId == request.auth.uid
+        && get(/databases/$(database)/documents/wanted/$(n().wantedId)).data.ownerId == n().userId; }
+      allow read: if me(resource.data.userId);
+      allow update: if me(resource.data.userId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']) && request.resource.data.read == true;
+      allow create: if vit() && n().fromUserId == request.auth.uid && n().read == false && n().createdAt == request.time
+        && n().keys().hasOnly(['userId','fromUserId','type','listingId','historyId','wantedId','text','href','oldPrice','newPrice','percentOff','read','createdAt'])
+        && (priceDropOk() || wantedOk());
+    }
+
+    match /conversations/{cid} {
+      function cdata() { return getAfter(/databases/$(database)/documents/conversations/$(cid)).data; }
+      function otherUid() { return cdata().participants[0] == request.auth.uid ? cdata().participants[1] : cdata().participants[0]; }
+      function blocks(a, b) { return exists(/databases/$(database)/documents/blocks/$(a + '_' + b)); }
+      allow read: if vit() && request.auth.uid in resource.data.participants;
+      allow create: if vit() && request.resource.data.buyerId == request.auth.uid && cid == request.resource.data.listingId + '_' + request.auth.uid
+        && request.resource.data.sellerId == get(lpath(request.resource.data.listingId)).data.sellerId && request.resource.data.sellerId != request.auth.uid
+        && request.resource.data.participants == [request.auth.uid, request.resource.data.sellerId]
+        && !blocks(request.resource.data.sellerId, request.auth.uid)
+        && request.resource.data.keys().hasOnly(['listingId','listingTitle','listingPrice','buyerId','sellerId','participants','unread','lastMessage','lastMessageAt','createdAt'])
+        && request.resource.data.createdAt == request.time;
+      allow update: if vit() && request.auth.uid in resource.data.participants
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['unread','lastMessage','lastMessageAt'])
+        && (request.resource.data.unread[request.auth.uid] == 0 || request.resource.data.unread[request.auth.uid] == resource.data.unread[request.auth.uid]);
+      match /messages/{mid} {
+        allow read: if vit() && request.auth.uid in get(/databases/$(database)/documents/conversations/$(cid)).data.participants;
+        allow create: if vit() && request.auth.uid in cdata().participants && request.resource.data.keys().hasOnly(['senderId','text','createdAt'])
+          && request.resource.data.senderId == request.auth.uid && request.resource.data.text is string
+          && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 2000 && request.resource.data.createdAt == request.time
+          && !blocks(otherUid(), request.auth.uid) && !blocks(request.auth.uid, otherUid());
+      }
+    }
+    match /blocks/{bid} {
+      allow read, delete: if me(resource.data.blockerId);
+      allow create: if me(request.resource.data.blockerId) && bid == request.resource.data.blockerId + '_' + request.resource.data.blockedId && request.resource.data.blockerId != request.resource.data.blockedId;
+    }
+    match /reports/{rid} {
+      allow create: if me(request.resource.data.reporterId) && request.resource.data.status == 'open' && request.resource.data.reason is string && request.resource.data.reason.size() <= 200;
+      allow read, update: if admin();
+    }
+
+    match /wanted/{wid} {
+      allow read: if (vit() && (resource.data.status == 'active' || resource.data.ownerId == request.auth.uid)) || admin();
+      allow create: if me(request.resource.data.ownerId) && request.resource.data.status == 'active' && request.resource.data.campusId == 'vit-chennai'
+        && request.resource.data.title is string && request.resource.data.title.size() >= 3 && request.resource.data.title.size() <= 100
+        && request.resource.data.maxBudget is int && request.resource.data.maxBudget > 0 && request.resource.data.createdAt == request.time
+        && request.resource.data.expiresAt > request.time && request.resource.data.expiresAt < request.time + duration.value(365, 'd');
+      allow update: if me(resource.data.ownerId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt']) && request.resource.data.status in ['closed','fulfilled'];
+      allow delete: if me(resource.data.ownerId) || admin();
+      match /responses/{rid} {
+        function w() { return get(/databases/$(database)/documents/wanted/$(wid)).data; }
+        allow read: if vit() && (resource.data.responderId == request.auth.uid || w().ownerId == request.auth.uid);
+        allow create: if me(request.resource.data.responderId) && rid == request.resource.data.listingId && w().status == 'active' && w().ownerId != request.auth.uid
+          && get(lpath(rid)).data.sellerId == request.auth.uid && request.resource.data.createdAt == request.time
+          && request.resource.data.keys().hasOnly(['responderId','listingId','listingTitle','price','createdAt']);
+      }
+    }
+    // Everything else is denied by default.
+  }
+}

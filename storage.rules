@@ -1,0 +1,14 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function vit() { return request.auth != null && request.auth.token.email_verified == true
+      && request.auth.token.email.lower().matches('^[a-z]+\\.[a-z]+[0-9]{0,4}@vitstudent\\.ac\\.in$'); }
+    match /{kind}/{uid}/{file} {
+      allow read: if vit();
+      allow create: if vit() && request.auth.uid == uid && kind in ['listings', 'wanted', 'avatars']
+        && request.resource.size < 5 * 1024 * 1024 && request.resource.contentType.matches('image/(jpeg|png|webp|gif)');
+      allow delete: if vit() && request.auth.uid == uid;
+      allow update: if false;
+    }
+  }
+}

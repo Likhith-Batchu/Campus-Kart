@@ -1,0 +1,93 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function authed() { return request.auth != null && request.auth.token.get('verified', false) == true && request.auth.token.get('suspended', false) == false; }
+    function admin() { return authed() && request.auth.token.get('admin', false) == true; }
+    function me(u) { return authed() && request.auth.uid == u; }
+    function validListing(d) {
+      return d.title is string && d.title.size() >= 3 && d.title.size() <= 100
+        && d.description is string && d.description.size() <= 3000
+        && d.category in ['electronics','books','calculators','hostel','furniture','cycles-sports','fashion','gaming','lab','misc']
+        && d.price is int && d.price > 0 && d.price < 10000000
+        && d.negotiable is bool
+        && d.condition in ['brand-new','like-new','good','used','heavily-used']
+        && d.imageUrls is list && d.imageUrls.size() <= 8
+        && d.status in ['active','sold','inactive'];
+    }
+
+    match /users/{uid} {
+      allow read: if me(uid) || admin();
+      allow update: if me(uid) && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['verified','email','role','suspended','createdAt']);
+    }
+    match /publicProfiles/{uid} { allow read: if authed(); }
+
+    match /listings/{id} {
+      allow read: if authed() && (resource.data.status == 'active' || resource.data.sellerId == request.auth.uid) || admin();
+      allow create: if me(request.resource.data.sellerId) && validListing(request.resource.data)
+        && request.resource.data.status == 'active' && request.resource.data.createdAt == request.time;
+      allow update: if (me(resource.data.sellerId) && validListing(request.resource.data)
+        && request.resource.data.sellerId == resource.data.sellerId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.get('favouriteCount', 0) == resource.data.get('favouriteCount', 0)) || admin();
+      allow delete: if me(resource.data.sellerId) || admin();
+      // Written only by Cloud Functions (Admin SDK bypasses rules)
+      match /priceHistory/{h} { allow read: if authed(); allow write: if false; }
+    }
+
+    match /favourites/{fid} {
+      allow read, delete: if me(resource.data.userId);
+      allow create: if me(request.resource.data.userId)
+        && fid == request.resource.data.userId + '_' + request.resource.data.listingId
+        && request.resource.data.keys().hasOnly(['userId','listingId','createdAt']);
+    }
+
+    match /notifications/{nid} {
+      allow read: if me(resource.data.userId);
+      allow update: if me(resource.data.userId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+    }
+
+    // Conversations are created via callable; messages are client-written but rule-gated.
+    match /conversations/{cid} {
+      allow read: if authed() && request.auth.uid in resource.data.participants;
+      match /messages/{mid} {
+        function conv() { return get(/databases/$(database)/documents/conversations/$(cid)).data; }
+        function other() { return conv().participants[0] == request.auth.uid ? conv().participants[1] : conv().participants[0]; }
+        allow read: if authed() && request.auth.uid in conv().participants;
+        allow create: if authed() && request.auth.uid in conv().participants
+          && request.resource.data.keys().hasOnly(['senderId','text','createdAt'])
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.text is string && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 2000
+          && request.resource.data.createdAt == request.time
+          && !exists(/databases/$(database)/documents/blocks/$(other() + '_' + request.auth.uid))
+          && !exists(/databases/$(database)/documents/blocks/$(request.auth.uid + '_' + other()));
+      }
+    }
+    match /blocks/{bid} {
+      allow read, delete: if me(resource.data.blockerId);
+      allow create: if me(request.resource.data.blockerId) && bid == request.resource.data.blockerId + '_' + request.resource.data.blockedId
+        && request.resource.data.blockerId != request.resource.data.blockedId;
+    }
+
+    match /reports/{rid} {
+      allow create: if me(request.resource.data.reporterId) && request.resource.data.status == 'open'
+        && request.resource.data.reason is string && request.resource.data.reason.size() <= 200;
+      allow read, update: if admin();
+    }
+
+    match /wanted/{wid} {
+      allow read: if authed() && (resource.data.status == 'active' || resource.data.ownerId == request.auth.uid) || admin();
+      allow create: if me(request.resource.data.ownerId) && request.resource.data.status == 'active'
+        && request.resource.data.title is string && request.resource.data.title.size() >= 3 && request.resource.data.title.size() <= 100
+        && request.resource.data.maxBudget is int && request.resource.data.maxBudget > 0
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.expiresAt < request.time + duration.value(60, 'd');
+      allow update: if me(resource.data.ownerId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','updatedAt'])
+        && request.resource.data.status in ['closed','fulfilled'];
+      allow delete: if me(resource.data.ownerId) || admin();
+      match /responses/{rid} {
+        allow read: if authed() && (get(/databases/$(database)/documents/wanted/$(wid)).data.ownerId == request.auth.uid || resource.data.responderId == request.auth.uid);
+      }
+    }
+    // otpRequests, pendingSignups, everything else: denied by default.
+  }
+}
